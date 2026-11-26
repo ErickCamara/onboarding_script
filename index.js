@@ -583,6 +583,41 @@ async function downloadImageBuffer(url) {
  * Cria (POST) ou edita (PUT) a integração na API, dependendo se já existe.
  * Lança erro se a chamada falhar (quem chama decide o que fazer).
  */
+/**
+ * Grava (sobrescrevendo) o integracoes-criadas.json com as integrações
+ * criadas/editadas nesta execução e mostra uma tabela número -> id no
+ * console. Chamado logo depois do createOrUpdateIntegration, e de novo
+ * quando o teste de template preenche o wasDelivered, para que o id não se
+ * perca se o fluxo for interrompido nas etapas interativas seguintes.
+ */
+const INTEGRACOES_CRIADAS_FILE = 'integracoes-criadas.json';
+
+function saveIntegracoesCriadas(integrations, { printTable = false } = {}) {
+  const results = integrations.map(integration => ({
+    id: integration.integrationId,
+    number: integration.number,
+    accountName: integration.accountName,
+    broker: integration.type,
+    criacao: integration.criacao,
+    token: integration.token,
+    templateName: integration.templateName || 'Default Template',
+    metaParams: integration.metaParams ? integration.metaParams : [],
+    wasDelivered: integration.wasDelivered || '',
+  }));
+
+  try {
+    fs.writeFileSync(INTEGRACOES_CRIADAS_FILE, JSON.stringify(results, null, 2));
+  } catch (error) {
+    console.error(`❌ Não consegui gravar ${INTEGRACOES_CRIADAS_FILE}:`, error.message);
+  }
+
+  if (printTable && results.length) {
+    console.log('\n=== INTEGRAÇÕES CRIADAS/EDITADAS ===');
+    console.table(results.map(r => ({ numero: r.number, broker: r.broker, criacao: r.criacao, integrationId: r.id })));
+    console.log(`(salvo em ${INTEGRACOES_CRIADAS_FILE})`);
+  }
+}
+
 async function createOrUpdateIntegration(integration, existingId) {
   const method = existingId ? "put" : "post";
   const url = existingId
@@ -983,6 +1018,7 @@ async function phaseCreateOrUpdateAll(integrations) {
       step = 'processar resposta da API';
       integration.integrationId = integrationData.id;
       integration.accountName = integrationData.accountName;
+      integration.criacao = existingId ? 'atualizada' : 'criada';
       summaryEntry.integrationId = integrationData.id;
       summaryEntry.criacao = existingId ? 'atualizada' : 'criada';
       ready.push(integration);
@@ -996,6 +1032,8 @@ async function phaseCreateOrUpdateAll(integrations) {
       );
     }
   }
+
+  saveIntegracoesCriadas(ready, { printTable: true });
 
   return { ready, summary };
 }
@@ -1686,6 +1724,7 @@ async function runOnboardingCompleto(rl, bodyType = testBodyType) {
 
   const runTest = await askYesNo(rl, 'Deseja realizar o teste de template agora, antes de configurar?');
   await phaseTest(ready, bodyType, summary, runTest);
+  if (runTest) saveIntegracoesCriadas(ready);
 
   const mode = await askOnboardingMode(rl);
 
@@ -1716,15 +1755,7 @@ async function runOnboardingCompleto(rl, bodyType = testBodyType) {
 
   await phaseDynamo(ready, summary);
 
-  const results = ready.map(integration => ({
-    id: integration.integrationId,
-    accountName: integration.accountName,
-    token: integration.token,
-    templateName: integration.templateName || 'Default Template',
-    metaParams: integration.metaParams ? integration.metaParams : [],
-    wasDelivered: integration.wasDelivered || '',
-  }));
-  fs.writeFileSync("integracoes-criadas.json", JSON.stringify(results, null, 2));
+  saveIntegracoesCriadas(ready);
 
   printAndSaveSummary(summary, poolConfigsCollected);
 
@@ -2483,8 +2514,10 @@ async function runDuplicarConfiguracao(rl) {
       const existingId = await checkIfExists(novo.number);
       const integrationData = await createOrUpdateIntegration(novo, existingId);
       novo.integrationId = integrationData.id;
+      novo.accountName = integrationData.accountName;
+      novo.criacao = existingId ? 'atualizada' : 'criada';
       linha.integrationId = integrationData.id;
-      linha.criacao = existingId ? 'atualizada' : 'criada';
+      linha.criacao = novo.criacao;
       console.log(`✅ ${novo.number}: integração ${existingId ? 'atualizada' : 'criada'} (id: ${integrationData.id}).`);
     } catch (error) {
       console.error(`❌ ${novo.number}: falha ao criar/editar integração.`, error?.response?.data || error.message);
@@ -2493,6 +2526,8 @@ async function runDuplicarConfiguracao(rl) {
 
     prontos.push({ novo, linha });
   }
+
+  saveIntegracoesCriadas(prontos.map(({ novo }) => novo), { printTable: true });
 
   // Fase 2: teste de template (opcional), antes de qualquer replicação.
   let seguirComDuplicacao = prontos.length > 0;
