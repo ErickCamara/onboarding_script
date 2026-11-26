@@ -790,20 +790,106 @@ async function askTemplateStrategy(rl, { disallowTemplateConfig = false } = {}) 
   }
 }
 
+// ==========================================================================
+// RECEPTIVE MULTI IDS (Supabase da Nyx): fonte de new_from, button_url e
+// new_integration_id de cada pool. O usuário informa só o pool_id e o
+// script busca o resto, em vez de digitar à mão.
+// Autenticação: chave pública (publishable/anon) do Supabase da Nyx,
+// NYX_SUPABASE_ANON_KEY no .env, no apikey e no Authorization. A tabela
+// aceita leitura com essa chave; o accessToken do login da NEFEX é recusado
+// pelo Supabase ("No suitable key was found to decode the JWT").
+// RECEPTIVE_API_URL é opcional.
+// ==========================================================================
+const RECEPTIVE_API_URL = process.env.RECEPTIVE_API_URL || 'https://ltzqmfgbbijnekgcocmz.supabase.co';
+const RECEPTIVE_SELECT = 'id,source_number,real_integration_id,new_integration_id,pool_id,new_from,button_url,pool_name,workflow_tag,has_business,business_integration_ids';
+
+async function fetchReceptiveRowsByPool(poolId) {
+  const key = process.env.NYX_SUPABASE_ANON_KEY;
+  if (isBlankField(key)) {
+    throw new Error('NYX_SUPABASE_ANON_KEY não definido no .env (valor do header apikey do curl da Nyx)');
+  }
+
+  const response = await axios.get(`${RECEPTIVE_API_URL}/rest/v1/receptive_multi_ids`, {
+    params: { select: RECEPTIVE_SELECT, pool_id: `eq.${poolId}`, order: 'created_at.asc' },
+    headers: {
+      accept: 'application/json',
+      'accept-profile': 'public',
+      apikey: key,
+      authorization: `Bearer ${key}`,
+    },
+  });
+  return Array.isArray(response.data) ? response.data : [];
+}
+
+function describeReceptiveError(error) {
+  const status = error.response?.status;
+  const detail = error.response?.data?.message || error.message;
+  if (status === 401 || status === 403) {
+    return `HTTP ${status}: chave recusada (${detail}). Confira o NYX_SUPABASE_ANON_KEY no .env.`;
+  }
+  return status ? `HTTP ${status}: ${detail}` : detail;
+}
+
+async function pickReceptiveRow(rl, rows) {
+  if (rows.length === 1) return rows[0];
+
+  console.log(`\nEncontrei ${rows.length} configurações para esse pool:`);
+  rows.forEach((r, i) => {
+    console.log(`  ${i + 1} - ${r.pool_name || '(sem nome)'} | source_number=${r.source_number} | new_from=${r.new_from} | button_url=${r.button_url} | new_integration_id=${r.new_integration_id}${r.workflow_tag ? ` | tag=${r.workflow_tag}` : ''}`);
+  });
+  while (true) {
+    const choice = await askNumber(rl, 'Qual configuração usar? ');
+    if (Number.isInteger(choice) && choice >= 1 && choice <= rows.length) return rows[choice - 1];
+    console.log(`Opção inválida. Escolha de 1 a ${rows.length}.`);
+  }
+}
+
 /**
- * Coleta os campos do template_config_pool que não vêm automaticamente do
- * dados.txt/contexto (name e integration_id são resolvidos à parte).
+ * Coleta os campos do template_config_pool que não vêm do dados.txt
+ * (name e integration_id são resolvidos à parte). Pede só o pool_id e busca
+ * new_from, button_url e new_integration_id no receptive_multi_ids. Se a API
+ * falhar, não achar o pool ou vier campo vazio, cai pro preenchimento manual
+ * só do que faltou.
  */
 async function askTemplateConfigPoolSharedFields(rl) {
   while (true) {
-    const newFrom = await ask(rl, 'Valor do new_from (template_config_pool): ');
     const poolId = await askUuid(rl, 'Valor do pool_id (UUID): ');
-    const buttonUrl = await ask(rl, 'Valor do button_url: ');
-    const newIntegrationId = await askUuid(rl, 'Valor do new_integration_id (UUID): ');
+
+    let row = null;
+    try {
+      console.log('Buscando configuração do pool na Nyx (receptive_multi_ids)...');
+      const rows = await fetchReceptiveRowsByPool(poolId);
+      if (rows.length) {
+        row = await pickReceptiveRow(rl, rows);
+      } else {
+        console.log(`⚠️ Nenhuma configuração encontrada no receptive_multi_ids para o pool ${poolId}.`);
+      }
+    } catch (error) {
+      console.log(`⚠️ Não consegui buscar a configuração do pool: ${describeReceptiveError(error)}`);
+    }
+
+    if (!row) {
+      const manual = await askYesNo(rl, 'Deseja preencher new_from, button_url e new_integration_id manualmente?');
+      if (!manual) continue;
+    }
+
+    let newFrom = row && !isBlankField(String(row.new_from ?? '')) ? String(row.new_from).trim() : null;
+    let buttonUrl = row && !isBlankField(String(row.button_url ?? '')) ? String(row.button_url).trim() : null;
+    let newIntegrationId = row && UUID_REGEX.test(String(row.new_integration_id ?? '').trim())
+      ? String(row.new_integration_id).trim()
+      : null;
+
+    if (row && (!newFrom || !buttonUrl || !newIntegrationId)) {
+      console.log('⚠️ A configuração do pool veio com campo(s) vazio(s) ou inválido(s); preencha o que faltou:');
+    }
+    if (!newFrom) newFrom = await ask(rl, 'Valor do new_from (template_config_pool): ');
+    if (!buttonUrl) buttonUrl = await ask(rl, 'Valor do button_url: ');
+    if (!newIntegrationId) newIntegrationId = await askUuid(rl, 'Valor do new_integration_id (UUID): ');
 
     const confirmed = await confirmSummary(rl, 'Resumo do template_config_pool:', {
-      new_from: newFrom,
+      ...(row ? { pool_name: row.pool_name || '-', origem: 'receptive_multi_ids (Nyx)' } : { origem: 'manual' }),
       pool_id: poolId,
+      new_from: newFrom,
       button_url: buttonUrl,
       new_integration_id: newIntegrationId,
     });

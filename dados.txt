@@ -1,1 +1,0 @@
-556625300976, 556625300976, 1426487739412013, null, INFOBIP, null, 7f0d08cc-cd0d-4ec0-8bad-02db5b25ca82, service_confirmation_764826755436, null, pt_BR, false, 884370524725815
